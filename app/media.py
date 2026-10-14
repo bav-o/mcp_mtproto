@@ -15,6 +15,7 @@ import logging
 import os
 import tempfile
 from pathlib import Path
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from telethon import TelegramClient
@@ -56,8 +57,15 @@ def cached_file(target_dir: Path, mid: int, key: str | None, size: int) -> Path 
     return None
 
 
-async def download_message_media(client: TelegramClient, m: Any, target_dir: Path, size: int) -> tuple[Path, bool]:
-    """Скачать вложение сообщения m в target_dir. Возвращает (путь, взят_из_кэша)."""
+async def download_message_media(
+    client: TelegramClient,
+    m: Any,
+    target_dir: Path,
+    size: int,
+    progress: Callable[[int, int], Awaitable[None]] | None = None,
+) -> tuple[Path, bool]:
+    """Скачать вложение сообщения m в target_dir. Возвращает (путь, взят_из_кэша).
+    progress(скачано, всего) вызывается по ходу загрузки."""
     key = media_key(m)
     async with _locks.hold((str(target_dir), m.id)):
         cached = cached_file(target_dir, m.id, key, size)
@@ -72,7 +80,7 @@ async def download_message_media(client: TelegramClient, m: Any, target_dir: Pat
         os.close(fd)
         try:
             # файл уже существует — Telethon пишет ровно в него, не меняя имя
-            path = await retry_on_flood(lambda: client.download_media(m, file=tmp))
+            path = await retry_on_flood(lambda: client.download_media(m, file=tmp, progress_callback=progress))
             if not path:
                 raise ToolFailure("unsupported_media", "Telegram не отдал файл (тип медиа не поддерживается)")
             if os.path.abspath(path) != os.path.abspath(tmp):

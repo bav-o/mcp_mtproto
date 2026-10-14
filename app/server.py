@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import functools
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from telethon.errors import (
     ChannelPrivateError,
@@ -66,6 +67,7 @@ mcp = FastMCP("tg-collector", lifespan=_lifespan)
 _MAX_MEDIA_PER_CALL = 50
 _MAX_MEDIA_SIZE_MB = 4096  # 4 ГБ — максимум файла в Telegram (Premium)
 _MAX_EXPORT_WAIT_S = 50
+_PROGRESS_EVERY_S = 10  # без уведомлений хост обрывает долгий вызов (у Claude Code — через 30 мин)
 
 
 def _tool(*, read_only: bool, destructive: bool = False, idempotent: bool = False) -> Callable:
@@ -335,7 +337,7 @@ async def export_cancel(job_id: str) -> dict:
 
 @_tool(read_only=False, idempotent=True)
 async def download_media(
-    chat: str | int, message_ids: list[int], max_size_mb: int = _MAX_MEDIA_SIZE_MB
+    chat: str | int, message_ids: list[int], max_size_mb: int = _MAX_MEDIA_SIZE_MB, ctx: Context | None = None
 ) -> list[dict] | dict:
     """Скачать фото/видео/аудио/файлы из указанных сообщений чата на диск (data/media/<chat_id>/).
 
@@ -354,7 +356,7 @@ async def download_media(
     target_dir.mkdir(parents=True, exist_ok=True)
     msgs = await retry_on_flood(lambda: client.get_messages(entity, ids=message_ids))
     out: list[dict] = []
-    for mid, m in zip(message_ids, msgs):
+    for n, (mid, m) in enumerate(zip(message_ids, msgs), 1):
         try:
             if m is None:
                 raise ToolFailure("not_found", "сообщение не найдено")
@@ -365,7 +367,9 @@ async def download_media(
                 raise ToolFailure("unknown_size", "размер файла неизвестен (превью ссылки или нестандартное медиа)")
             if size > max_size_mb * 1024 * 1024:
                 raise ToolFailure("too_large", f"файл {size // 1024 // 1024} МБ больше лимита {max_size_mb} МБ")
-            path, cached = await download_message_media(client, m, target_dir, size)
+            path, cached = await download_message_media(
+                client, m, target_dir, size, progress=_progress_reporter(ctx, f"#{mid} ({n}/{len(message_ids)})")
+            )
             out.append(
                 {"id": mid, "ok": True, "path": str(path), "mime": m.file.mime_type, "size": size, "cached": cached}
             )
@@ -377,6 +381,24 @@ async def download_media(
             log.warning("download_media: msg=%s failed: %r", mid, e)
             out.append({"id": mid, "ok": False, "code": "download_failed", "error": f"{type(e).__name__}: {e}"})
     return out
+
+
+def _progress_reporter(ctx: Context | None, label: str) -> Callable[[int, int], Awaitable[None]] | None:
+    """Колбэк прогресса загрузки → MCP progress-уведомления не чаще раза в _PROGRESS_EVERY_S."""
+    if ctx is None:
+        return None
+    last = 0.0
+
+    async def report(done: int, total: int) -> None:
+        nonlocal last
+        now = time.monotonic()
+        if now - last < _PROGRESS_EVERY_S and done < total:
+            return
+        last = now
+        mb = 1024 * 1024
+        await ctx.report_progress(done, total or None, f"{label}: {done // mb} из {total // mb} МБ")
+
+    return report
 
 
 @_tool(read_only=True, idempotent=True)

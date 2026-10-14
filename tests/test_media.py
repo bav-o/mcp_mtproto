@@ -25,7 +25,7 @@ class FakeClient:
         self.payloads = list(payloads)
         self.calls = 0
 
-    async def download_media(self, m, file):
+    async def download_media(self, m, file, progress_callback=None):
         self.calls += 1
         payload = self.payloads.pop(0)
         with open(file, "wb") as fh:
@@ -80,3 +80,28 @@ def test_truncated_cached_file_is_redownloaded(tmp_path):
     Path(path).write_bytes(b"AAA")
     _, cached = asyncio.run(media.download_message_media(client, doc_message(), tmp_path, 6))
     assert not cached and Path(path).read_bytes() == b"AAABBB"
+
+
+def test_download_media_reports_progress_without_exposing_ctx():
+    import asyncio
+
+    import app.server as server
+
+    tool = server.mcp._tool_manager.get_tool("download_media")
+    assert tool.context_kwarg == "ctx"
+    assert "ctx" not in tool.parameters["properties"]
+
+    sent = []
+
+    class Ctx:
+        async def report_progress(self, progress, total=None, message=None):
+            sent.append((progress, total))
+
+    async def run():
+        report = server._progress_reporter(Ctx(), "#1 (1/1)")
+        for done in (0, 10, 20, 100):  # без паузы — проходят первое и финальное
+            await report(done, 100)
+
+    asyncio.run(run())
+    assert sent == [(0, 100), (100, 100)]
+    assert server._progress_reporter(None, "x") is None
