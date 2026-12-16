@@ -43,7 +43,8 @@ def topic_of(m: Any) -> int:
 async def iter_messages(client: TelegramClient, entity: Any, topic_id: int | None, **kwargs: Any) -> AsyncIterator[Any]:
     """client.iter_messages с фильтром по теме (None — все темы).
 
-    Обычная тема — серверный фильтр (getReplies). Поиск (search) getReplies не умеет, а General
+    Обычная тема — серверный фильтр (getReplies). Поиск (search) и фильтр (filter, например
+    закреплённые) getReplies не умеет — Telethon при reply_to молча их игнорирует, — а General
     через него не отдаётся: тогда перебираем весь чат и отбираем сообщения темы сами, сохраняя limit.
     """
     if topic_id is None:
@@ -51,7 +52,7 @@ async def iter_messages(client: TelegramClient, entity: Any, topic_id: int | Non
             yield m
         return
     require_forum(entity)
-    if topic_id != GENERAL_TOPIC_ID and "search" not in kwargs:
+    if topic_id != GENERAL_TOPIC_ID and "search" not in kwargs and "filter" not in kwargs:
         async for m in client.iter_messages(entity, reply_to=topic_id, **kwargs):
             yield m
         return

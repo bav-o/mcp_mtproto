@@ -36,7 +36,7 @@ from telethon.errors import (
 )
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
-from telethon.tl.types import Channel, Chat, User
+from telethon.tl.types import Channel, Chat, InputMessagesFilterPinned, User
 from telethon.utils import get_peer_id
 
 from app import bots, topics
@@ -118,6 +118,7 @@ def _message_row(m: Any, with_sender: bool = True, forum: bool = False) -> dict:
         row["sender"] = (getattr(s, "username", None) or getattr(s, "first_name", None)) if s else None
     row.update(
         text=m.message or None,
+        pinned=bool(getattr(m, "pinned", False)),
         has_media=m.media is not None,
         media_type=type(m.media).__name__ if m.media else None,
     )
@@ -200,6 +201,7 @@ async def get_history(
     limit: int = 200,
     before_id: int | None = None,
     topic_id: int | None = None,
+    pinned_only: bool = False,
 ) -> list[dict] | dict:
     """История сообщений чата за период [since, until), от старых к новым.
 
@@ -212,6 +214,8 @@ async def get_history(
     export_chat_md).
     before_id — продолжение: только сообщения с id меньше этого (передайте наименьший id
     из предыдущего ответа, чтобы получить более старые).
+    pinned_only — только закреплённые сообщения (все, а не одно верхнее в шапке чата);
+    у каждого сообщения есть поле pinned.
     """
     check_range("limit", limit, 1, 5000)
     since_dt, until_dt = parse_range(since, until)
@@ -221,6 +225,8 @@ async def get_history(
     kwargs: dict[str, Any] = {"limit": limit, "offset_date": until_dt}
     if before_id:
         kwargs["offset_id"] = before_id
+    if pinned_only:
+        kwargs["filter"] = InputMessagesFilterPinned()  # серверный фильтр: перебирать весь чат не нужно
     forum = topics.is_forum(entity)
     async for m in topics.iter_messages(client, entity, topic_id, **kwargs):
         if since_dt and m.date and m.date < since_dt:
@@ -232,13 +238,19 @@ async def get_history(
 
 @_tool(read_only=True, idempotent=True)
 async def search_messages(
-    chat: str | int, query: str, limit: int = 100, before_id: int | None = None, topic_id: int | None = None
+    chat: str | int,
+    query: str,
+    limit: int = 100,
+    before_id: int | None = None,
+    topic_id: int | None = None,
+    pinned_only: bool = False,
 ) -> list[dict] | dict:
     """Поиск сообщений по ключевым словам внутри одного чата (серверный поиск Telegram).
 
     limit — от 1 до 1000. before_id — продолжение: только сообщения с id меньше этого
     (наименьший id из предыдущего ответа).
     topic_id — искать только в одной теме (вкладке) форум-группы; id тем — из list_topics.
+    pinned_only — искать только среди закреплённых сообщений.
     """
     check_range("limit", limit, 1, 1000)
     client = await telegram.get()
@@ -246,6 +258,8 @@ async def search_messages(
     kwargs: dict[str, Any] = {"search": query, "limit": limit}
     if before_id:
         kwargs["offset_id"] = before_id
+    if pinned_only:
+        kwargs["filter"] = InputMessagesFilterPinned()
     forum = topics.is_forum(entity)
     return [
         _message_row(m, with_sender=False, forum=forum)
