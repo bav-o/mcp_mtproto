@@ -39,7 +39,7 @@ from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInv
 from telethon.tl.types import Channel, Chat, InputMessagesFilterPinned, User
 from telethon.utils import get_peer_id
 
-from app import bots, topics
+from app import bots, links, topics
 from app.client import TelegramService, resolve_bot, resolve_entity
 from app.common import ToolFailure, check_range, iso, parse_range
 from app.export import DEFAULT_MAX_MB, DEFAULT_MAX_WORDS, ExportManager
@@ -65,6 +65,7 @@ async def _lifespan(_server: FastMCP) -> AsyncIterator[None]:
 mcp = FastMCP("tg-collector", lifespan=_lifespan)
 
 _MAX_MEDIA_PER_CALL = 50
+_MAX_MESSAGES_PER_CALL = 100  # один запрос channels.getMessages
 _MAX_MEDIA_SIZE_MB = 4096  # 4 ГБ — максимум файла в Telegram (Premium)
 _MAX_EXPORT_WAIT_S = 50
 _PROGRESS_EVERY_S = 10  # без уведомлений хост обрывает долгий вызов (у Claude Code — через 30 мин)
@@ -122,6 +123,8 @@ def _message_row(m: Any, with_sender: bool = True, forum: bool = False) -> dict:
         has_media=m.media is not None,
         media_type=type(m.media).__name__ if m.media else None,
     )
+    if found := links.extract_links(m):  # только если есть — не раздувать длинную историю
+        row["links"] = found
     return row
 
 
@@ -216,6 +219,8 @@ async def get_history(
     из предыдущего ответа, чтобы получить более старые).
     pinned_only — только закреплённые сообщения (все, а не одно верхнее в шапке чата);
     у каждого сообщения есть поле pinned.
+    text — без разметки; ссылки (гиперссылки, адреса, URL-кнопки) — в поле links, у ссылок
+    на сообщения Telegram есть target: передайте его в get_messages, чтобы прочитать их.
     """
     check_range("limit", limit, 1, 5000)
     since_dt, until_dt = parse_range(since, until)
@@ -272,6 +277,29 @@ async def search_messages(
     return [
         _message_row(m, with_sender=False, forum=forum)
         async for m in topics.iter_messages(client, entity, topic_id, **kwargs)
+    ]
+
+
+@_tool(read_only=True, idempotent=True)
+async def get_messages(chat: str | int, message_ids: list[int]) -> list[dict] | dict:
+    """Сообщения чата по номерам — например, по target из поля links (ссылки на сообщения).
+
+    chat — id, @username или ссылка t.me/...; message_ids — до 100 номеров за вызов.
+    Порядок ответа — как в message_ids; отсутствующее/удалённое сообщение —
+    {"id": N, "ok": false, "code": "not_found"}.
+    Ссылка с comment_id ведёт в группу обсуждения канала: комментарий лежит там, а не в канале.
+    """
+    if not message_ids:
+        return []
+    check_range("количество message_ids", len(message_ids), 1, _MAX_MESSAGES_PER_CALL)
+    client = await telegram.get()
+    entity = await resolve_entity(client, chat)
+    msgs = await retry_on_flood(lambda: client.get_messages(entity, ids=message_ids))
+    forum = topics.is_forum(entity)
+    return [
+        _message_row(m, forum=forum) if m is not None else {"id": mid, "ok": False, "code": "not_found",
+                                                            "error": "сообщение не найдено или удалено"}
+        for mid, m in zip(message_ids, msgs)
     ]
 
 

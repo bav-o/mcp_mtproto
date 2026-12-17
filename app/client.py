@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 from contextlib import suppress
 from pathlib import Path
 from typing import IO, Any
@@ -25,6 +24,7 @@ from telethon.errors import UsernameInvalidError, UsernameNotOccupiedError
 from telethon.tl.types import User
 
 from app.common import ToolFailure
+from app.links import private_chat_peer
 from app.flood import retry_on_flood
 
 log = logging.getLogger("tg-collector")
@@ -187,17 +187,14 @@ class TelegramService:
         await self.close()
 
 
-_PRIVATE_LINK_RE = re.compile(r"^(?:https?://)?t\.me/c/(\d+)(?:/.*)?$")
-
-
 def parse_chat(chat: str | int) -> str | int:
     """Строку из цифр ("-100123…") превращает в int: иначе Telethon ищет её как username/телефон.
-    Ссылку на приватную группу t.me/c/<id>/… — в id вида -100<id>."""
+    Ссылку на приватную группу t.me/c/<id>/… — в id диалога -(10**12 + id), как в list_dialogs."""
     if isinstance(chat, str):
         if chat.strip().lstrip("-").isdigit():
             return int(chat.strip())
-        if m := _PRIVATE_LINK_RE.match(chat.strip()):
-            return int(f"-100{m.group(1)}")
+        if (peer := private_chat_peer(chat)) is not None:
+            return peer
     return chat
 
 
