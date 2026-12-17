@@ -227,11 +227,19 @@ async def get_history(
         kwargs["offset_id"] = before_id
     if pinned_only:
         kwargs["filter"] = InputMessagesFilterPinned()  # серверный фильтр: перебирать весь чат не нужно
+        # с filter Telethon делает messages.search, где Telegram игнорирует max_date; обход SDK
+        # (offset_id по сообщению до даты) не срабатывает с before_id или если до until пусто —
+        # верхнюю границу и limit соблюдаем сами (закреплений немного)
+        kwargs["limit"] = None
     forum = topics.is_forum(entity)
     async for m in topics.iter_messages(client, entity, topic_id, **kwargs):
+        if until_dt and m.date and m.date >= until_dt:
+            continue
         if since_dt and m.date and m.date < since_dt:
             break
         out.append(_message_row(m, forum=forum))
+        if len(out) >= limit:
+            break
     out.reverse()
     return out
 
@@ -369,8 +377,11 @@ async def download_media(
     target_dir = MEDIA_DIR / str(get_peer_id(entity))
     target_dir.mkdir(parents=True, exist_ok=True)
     msgs = await retry_on_flood(lambda: client.get_messages(entity, ids=message_ids))
+    planned = [_planned_size(m, max_size_mb) for m in msgs]
+    progress = _CallProgress(ctx, sum(planned))
     out: list[dict] = []
-    for n, (mid, m) in enumerate(zip(message_ids, msgs), 1):
+    for n, (mid, m, planned_size) in enumerate(zip(message_ids, msgs, planned), 1):
+        label = f"#{mid} ({n}/{len(message_ids)})"
         try:
             if m is None:
                 raise ToolFailure("not_found", "сообщение не найдено")
@@ -382,7 +393,7 @@ async def download_media(
             if size > max_size_mb * 1024 * 1024:
                 raise ToolFailure("too_large", f"файл {size // 1024 // 1024} МБ больше лимита {max_size_mb} МБ")
             path, cached = await download_message_media(
-                client, m, target_dir, size, progress=_progress_reporter(ctx, f"#{mid} ({n}/{len(message_ids)})")
+                client, m, target_dir, size, progress=progress.for_file(label, size)
             )
             out.append(
                 {"id": mid, "ok": True, "path": str(path), "mime": m.file.mime_type, "size": size, "cached": cached}
@@ -394,25 +405,53 @@ async def download_media(
         except Exception as e:  # noqa: BLE001 — один сбойный файл не должен терять остальные
             log.warning("download_media: msg=%s failed: %r", mid, e)
             out.append({"id": mid, "ok": False, "code": "download_failed", "error": f"{type(e).__name__}: {e}"})
+        finally:
+            await progress.file_done(label, planned_size)
     return out
 
 
-def _progress_reporter(ctx: Context | None, label: str) -> Callable[[int, int], Awaitable[None]] | None:
-    """Колбэк прогресса загрузки → MCP progress-уведомления не чаще раза в _PROGRESS_EVERY_S."""
-    if ctx is None:
-        return None
-    last = 0.0
+def _planned_size(m: Any, max_size_mb: int) -> int:
+    """Сколько байт этого сообщения войдёт в общий прогресс (0 — файл не будет скачиваться)."""
+    size = getattr(getattr(m, "file", None), "size", None) if m is not None and m.media else None
+    return size if size is not None and size <= max_size_mb * 1024 * 1024 else 0
 
-    async def report(done: int, total: int) -> None:
-        nonlocal last
-        now = time.monotonic()
-        if now - last < _PROGRESS_EVERY_S and done < total:
+
+class _CallProgress:
+    """Прогресс всего вызова download_media → MCP progress-уведомления.
+
+    У вызова один progressToken, а MCP требует, чтобы progress только рос: считаем байты по всем
+    файлам вызова (готовые + текущий), откаты (новый файл, повтор после FloodWait) не отправляем.
+    Промежуточные уведомления — не чаще раза в _PROGRESS_EVERY_S, конец файла — всегда.
+    """
+
+    def __init__(self, ctx: Context | None, total: int) -> None:
+        self.ctx, self.total = ctx, total
+        self.base = 0  # байты уже обработанных файлов
+        self.sent = -1  # последний отправленный progress
+        self.last = 0.0
+
+    def for_file(self, label: str, size: int) -> Callable[[int, int], Awaitable[None]] | None:
+        if self.ctx is None:
+            return None
+
+        async def report(done: int, _total: int) -> None:
+            await self._emit(label, self.base + min(done, size), force=False)
+
+        return report
+
+    async def file_done(self, label: str, size: int) -> None:
+        self.base += size
+        await self._emit(label, self.base, force=True)
+
+    async def _emit(self, label: str, value: int, *, force: bool) -> None:
+        if self.ctx is None or value <= self.sent:
             return
-        last = now
+        now = time.monotonic()
+        if not force and now - self.last < _PROGRESS_EVERY_S:
+            return
+        self.last, self.sent = now, value
         mb = 1024 * 1024
-        await ctx.report_progress(done, total or None, f"{label}: {done // mb} из {total // mb} МБ")
-
-    return report
+        await self.ctx.report_progress(value, self.total or None, f"{label}: {value // mb} из {self.total // mb} МБ")
 
 
 @_tool(read_only=True, idempotent=True)

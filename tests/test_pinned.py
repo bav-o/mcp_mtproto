@@ -1,27 +1,40 @@
 """Закреплённые сообщения: поле pinned и серверный фильтр pinned_only в get_history/search_messages."""
 
 import asyncio
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 from telethon.tl.types import Channel, InputMessagesFilterPinned
 
 import app.server as server
-from conftest import message
+from conftest import DATE, message
 
 GROUP = Channel(id=6, title="Group", photo=None, date=None, megagroup=True, access_hash=2)
 
 
 class Client:
-    """Подставной клиент: запоминает аргументы iter_messages, фильтр применяет как сервер Telegram."""
+    """Подставной клиент: запоминает аргументы iter_messages и ведёт себя как Telethon + Telegram.
+
+    С filter Telethon делает messages.search, где Telegram игнорирует max_date (offset_date), а обход
+    SDK срабатывает не всегда — моделируем худший случай: offset_date при filter не действует.
+    Без filter (getHistory) offset_date — верхняя граница. limit соблюдается.
+    """
 
     def __init__(self, msgs):
         self.msgs, self.calls = msgs, []
 
     async def iter_messages(self, entity, **kw):
         self.calls.append(kw)
+        pinned_filter = isinstance(kw.get("filter"), InputMessagesFilterPinned)
+        until, limit, n = kw.get("offset_date"), kw.get("limit"), 0
         for m in self.msgs:
-            if isinstance(kw.get("filter"), InputMessagesFilterPinned) and not getattr(m, "pinned", False):
+            if pinned_filter and not getattr(m, "pinned", False):
                 continue
+            if until and not pinned_filter and m.date >= until:
+                continue
+            if limit is not None and n >= limit:
+                return
+            n += 1
             yield m
 
 
@@ -46,7 +59,6 @@ def test_history_pinned_only_uses_server_filter():
     rows = call(server.get_history, c, pinned_only=True, limit=5)
     assert [r["id"] for r in rows] == [3]
     assert isinstance(c.calls[0]["filter"], InputMessagesFilterPinned)
-    assert c.calls[0]["limit"] == 5
 
 
 def test_search_pinned_only_keeps_query():
@@ -75,3 +87,19 @@ def test_topic_with_pinned_filter_is_not_sent_as_reply_to():
     assert asyncio.run(go()) == [9]
     assert "reply_to" not in c.calls[0]
     assert isinstance(c.calls[0]["filter"], InputMessagesFilterPinned)
+
+
+def test_pinned_only_respects_until_when_server_ignores_it():
+    """Ревью P2: все закрепления после until (05.10 при until=01.10) — пустой ответ, как у истории."""
+    c = Client(MSGS)
+    assert call(server.get_history, c, until="2026-10-01") == []
+    assert call(server.get_history, c, until="2026-10-01", pinned_only=True) == []
+    assert call(server.get_history, c, until="2026-10-01", pinned_only=True, before_id=100) == []
+
+
+def test_pinned_only_limit_not_eaten_by_messages_after_until():
+    newer = [message(20 + i, pinned=True, date=DATE + timedelta(days=i + 1)) for i in range(3)]
+    older = [message(10 - i, pinned=True, date=DATE - timedelta(days=i + 1)) for i in range(3)]
+    c = Client(newer[::-1] + older)  # от новых к старым, как отдаёт Telegram
+    rows = call(server.get_history, c, until=DATE.isoformat(), limit=2, pinned_only=True)
+    assert [r["id"] for r in rows] == [9, 10]

@@ -83,25 +83,48 @@ def test_truncated_cached_file_is_redownloaded(tmp_path):
 
 
 def test_download_media_reports_progress_without_exposing_ctx():
-    import asyncio
-
     import app.server as server
 
     tool = server.mcp._tool_manager.get_tool("download_media")
     assert tool.context_kwarg == "ctx"
     assert "ctx" not in tool.parameters["properties"]
+    assert server._CallProgress(None, 100).for_file("x", 100) is None
 
-    sent = []
 
-    class Ctx:
-        async def report_progress(self, progress, total=None, message=None):
-            sent.append((progress, total))
+class ProgressCtx:
+    def __init__(self):
+        self.sent = []
 
-    async def run():
-        report = server._progress_reporter(Ctx(), "#1 (1/1)")
-        for done in (0, 10, 20, 100):  # без паузы — проходят первое и финальное
-            await report(done, 100)
+    async def report_progress(self, progress, total=None, message=None):
+        self.sent.append((progress, total))
 
-    asyncio.run(run())
-    assert sent == [(0, 100), (100, 100)]
-    assert server._progress_reporter(None, "x") is None
+
+def test_download_media_progress_is_monotonic_across_files_and_retries(monkeypatch):
+    """Ревью P2: один progressToken на вызов — progress не должен откатываться (было 10→100→10→100)."""
+    from unittest.mock import AsyncMock, patch
+
+    import app.server as server
+
+    monkeypatch.setattr(server, "_PROGRESS_EVERY_S", 0)  # видеть каждое уведомление
+    m1, m2, m3 = doc_message(1, size=100), doc_message(2, size=100), message(3)  # #3 без медиа
+    client = NS(get_messages=AsyncMock(return_value=[m1, m2, m3]))
+    # #1: обычная загрузка; #2: оборвалась на 50 и после FloodWait началась заново
+    steps = {1: [(10, 100), (100, 100)], 2: [(50, 100), (0, 100), (30, 100), (100, 100)]}
+
+    async def fake_download(client, m, target_dir, size, progress=None):
+        for done, total in steps[m.id]:
+            await progress(done, total)
+        return Path(target_dir) / f"{m.id}.pdf", False
+
+    ctx = ProgressCtx()
+    with patch.object(server.telegram, "get", AsyncMock(return_value=client)), \
+         patch.object(server, "resolve_entity", AsyncMock(return_value=NS(id=5))), \
+         patch.object(server, "get_peer_id", lambda e: 5), \
+         patch.object(server, "download_message_media", fake_download):
+        result = asyncio.run(server.download_media(5, [1, 2, 3], ctx=ctx))
+
+    assert [r["ok"] for r in result] == [True, True, False]
+    values = [p for p, _ in ctx.sent]
+    assert values == sorted(set(values)), values  # строго растёт
+    assert values == [10, 100, 150, 200]
+    assert {t for _, t in ctx.sent} == {200}  # total — весь вызов
