@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_TOOLS = {
     "list_dialogs", "join_channel", "get_history", "get_messages", "search_messages", "list_topics", "export_chat_md", "export_status",
     "export_resume", "export_cancel", "download_media", "list_participants", "send_to_bot",
-    "get_recent_bot_messages", "click_button",
+    "get_recent_bot_messages", "click_button", "delete_my_messages",
 }
 
 
@@ -35,6 +35,7 @@ def test_stdio_initialize_and_list_tools():
     assert set(tools) == EXPECTED_TOOLS
     assert tools["get_history"].annotations.readOnlyHint is True
     assert tools["send_to_bot"].annotations.readOnlyHint is False
+    assert tools["delete_my_messages"].annotations.destructiveHint is True
 
 
 def test_requirements_pin_mcp_1x():

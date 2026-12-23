@@ -8,3 +8,5 @@ __pycache__/
 .mcp.json
 .pytest_cache/
 rev.md
+convert.sh
+AGENTS.md

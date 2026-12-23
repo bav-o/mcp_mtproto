@@ -20,6 +20,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -39,7 +40,7 @@ from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInv
 from telethon.tl.types import Channel, Chat, InputMessagesFilterPinned, User
 from telethon.utils import get_peer_id
 
-from app import bots, links, topics
+from app import bots, deletion, links, topics
 from app.client import TelegramService, resolve_bot, resolve_entity
 from app.common import ToolFailure, check_range, iso, parse_range
 from app.export import DEFAULT_MAX_MB, DEFAULT_MAX_WORDS, ExportManager
@@ -68,6 +69,7 @@ _MAX_MEDIA_PER_CALL = 50
 _MAX_MESSAGES_PER_CALL = 100  # один запрос channels.getMessages
 _MAX_MEDIA_SIZE_MB = 4096  # 4 ГБ — максимум файла в Telegram (Premium)
 _MAX_EXPORT_WAIT_S = 50
+_MAX_DELETE_PER_CALL = 1000
 _PROGRESS_EVERY_S = 10  # без уведомлений хост обрывает долгий вызов (у Claude Code — через 30 мин)
 
 
@@ -504,6 +506,71 @@ async def list_participants(chat: str | int, limit: int = 500) -> list[dict] | d
         ]
     except ChatAdminRequiredError:
         raise ToolFailure("hidden", "список участников скрыт — нужны права администратора") from None
+
+
+@_tool(read_only=False, destructive=True, idempotent=True)
+async def delete_my_messages(
+    chat: str | int,
+    since: str,
+    until: str | None = None,
+    dry_run: bool = True,
+    limit: int = 500,
+) -> dict:
+    """Удалить СВОИ сообщения в группе за период [since, until) — у всех участников, необратимо.
+
+    Чужие сообщения не трогает: удаляются только сообщения текущего аккаунта. Только группы и
+    супергруппы (не каналы-ленты, не личные чаты и боты).
+    since — обязательная ISO-дата начала периода; until — конец (не включительно). В пробном
+    прогоне until можно не задавать — тогда это текущий момент, и точная граница вернётся в поле until.
+    dry_run — по умолчанию true: ничего не удаляет, только показывает, сколько сообщений найдено,
+    первое/последнее и примеры. Сначала вызовите так, покажите результат пользователю и удаляйте
+    (dry_run=false) только после его явного согласия.
+    Для удаления until обязателен: передайте значение until из результата пробного прогона —
+    так сообщения, написанные после него, под удаление не попадут.
+    limit — максимум сообщений за вызов, от 1 до 1000; если найдено больше — more=true, вызовите ещё раз.
+    Удаление идёт пачками по 100 с паузой; при FloodWait возвращается deleted и retry_after,
+    при любой другой ошибке посреди удаления — deleted и code=delete_failed.
+    """
+    check_range("limit", limit, 1, _MAX_DELETE_PER_CALL)
+    since_dt, until_dt = parse_range(since, until)
+    if since_dt is None:
+        raise ToolFailure("invalid_argument", "since обязателен — укажите начало периода (ISO-дата)")
+    if until_dt is None:
+        if not dry_run:
+            raise ToolFailure(
+                "invalid_argument",
+                "для удаления until обязателен — передайте until из результата пробного прогона (dry_run=true)",
+            )
+        until_dt = datetime.now(timezone.utc)  # фиксируем границу: её вернём и по ней же будем удалять
+        if since_dt >= until_dt:
+            raise ToolFailure("invalid_argument", "since должен быть раньше текущего момента")
+    client = await telegram.get()
+    entity = await resolve_entity(client, chat)
+    if _entity_kind(entity) not in ("group", "supergroup"):
+        raise ToolFailure("unsupported_chat", "delete_my_messages работает только в группах и супергруппах")
+    me = await retry_on_flood(client.get_me)
+    msgs, more = await deletion.find_own_messages(client, entity, me.id, since_dt, until_dt, limit)
+    out: dict[str, Any] = {
+        "ok": True,
+        "dry_run": dry_run,
+        "chat": getattr(entity, "title", None),
+        "since": iso(since_dt),
+        "until": iso(until_dt),
+        "found": len(msgs),
+        "more": more,
+    }
+    if msgs:
+        out["newest"] = {"id": msgs[0].id, "date": iso(msgs[0].date)}
+        out["oldest"] = {"id": msgs[-1].id, "date": iso(msgs[-1].date)}
+    if dry_run:
+        out["sample"] = [{"id": m.id, "date": iso(m.date), "text": (m.message or "")[:80] or None} for m in msgs[:5]]
+        return out
+    log.info("delete_my_messages: chat=%s since=%s until=%s count=%d", get_peer_id(entity), since, until, len(msgs))
+    result = await deletion.delete_batches(client, entity, [m.id for m in msgs])
+    out.update(result)
+    if "code" in result:
+        out["ok"] = False
+    return out
 
 
 @_tool(read_only=False)
